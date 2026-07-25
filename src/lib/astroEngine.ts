@@ -1,338 +1,239 @@
-// src/lib/astroEngine.ts
-
 import * as Astronomy from "astronomy-engine";
+import { addDays, zonedDateTimeToUtc } from "./time";
+import { PlannerLocation, PlannerSettings } from "./types";
 
-export interface AstroCoordinates {
-  altitude: number; // in degrees
-  azimuth: number;  // in degrees, 0 = North, 90 = East, etc.
-  ra?: number;      // Right Ascension in degrees
-  dec?: number;     // Declination in degrees
+const GALACTIC_CORE = Astronomy.Body.Star1;
+const CORE_RA_HOURS = 17.7611222;
+const CORE_DEC_DEGREES = -29.007806;
+
+// Astronomy Engine lets a fixed target use its precise rise/set and altitude solvers.
+Astronomy.DefineStar(GALACTIC_CORE, CORE_RA_HOURS, CORE_DEC_DEGREES, 26_000);
+
+export interface SkySample {
+  time: Date;
+  sunAltitude: number;
+  moonAltitude: number;
+  moonAzimuth: number;
+  moonIllumination: number;
+  coreAltitude: number;
+  coreAzimuth: number;
+  moonCoreSeparation: number;
+  score: number;
+  isAstronomicalDark: boolean;
+  isMoonless: boolean;
+  isObservable: boolean;
 }
 
-export interface AstroState {
-  sun: AstroCoordinates;
-  moon: AstroCoordinates & {
-    illumination: number; // 0.0 to 1.0
-    phaseName: string;    // "New Moon", "Waxing Crescent", etc.
-    phaseAngle: number;   // 0 to 360 degrees
-  };
-  galacticCore: AstroCoordinates;
-  moonCoreSeparation: number; // in degrees
-  isAstroDark: boolean;
-  isCoreVisible: boolean;
-  vqi: number; // A-VQI score (0 to 100)
+export interface ObservingWindow {
+  start: Date;
+  end: Date;
+  durationMinutes: number;
+  averageScore: number;
+  peakScore: number;
 }
-
-export interface LocationData {
-  latitude: number;
-  longitude: number;
-  elevation?: number; // in meters (optional)
-  bortle?: number;    // 1 to 9 (optional)
-}
-
-export interface AstroEngineOptions {
-  horizonThreshold?: number; // default 10 degrees
-  bortleScale?: number;     // 1 (excellent) to 9 (inner-city)
-}
-
-// Convert degrees to radians
-const degToRad = (deg: number): number => (deg * Math.PI) / 180;
-// Convert radians to degrees
-const radToDeg = (rad: number): number => (rad * 180) / Math.PI;
-
-// Normalize angle in degrees to [0, 360)
-const normalize360 = (angle: number): number => {
-  let normalized = angle % 360;
-  if (normalized < 0) {
-    normalized += 360;
-  }
-  return normalized;
-};
-
-/**
- * Get Moon Phase Name from illumination fraction and elongation angle
- */
-const getMoonPhaseName = (illumination: number, phaseAngle: number): string => {
-  const normalizedD = normalize360(phaseAngle);
-  if (illumination < 0.02) return "New Moon";
-  if (illumination > 0.98) return "Full Moon";
-  
-  if (normalizedD > 0 && normalizedD < 90) {
-    return illumination > 0.48 && illumination < 0.52 ? "First Quarter" : "Waxing Crescent";
-  }
-  if (normalizedD >= 90 && normalizedD < 180) {
-    return "Waxing Gibbous";
-  }
-  if (normalizedD >= 180 && normalizedD < 270) {
-    return "Waning Gibbous";
-  }
-  // normalizedD between 270 and 360
-  return illumination > 0.48 && illumination < 0.52 ? "Third Quarter" : "Waning Crescent";
-};
-
-/**
- * Main Calculation function for a single hourly timestamp
- */
-export const calculateAstroState = (
-  date: Date,
-  location: LocationData,
-  options: AstroEngineOptions = {}
-): AstroState => {
-  const { latitude, longitude, elevation = 0 } = location;
-  const horizonThreshold = options.horizonThreshold ?? 10;
-
-  const time = Astronomy.MakeTime(date);
-  const observer = new Astronomy.Observer(latitude, longitude, elevation);
-
-  // 1. Sun Position
-  const sunEquator = Astronomy.Equator(Astronomy.Body.Sun, time, observer, true, true);
-  const sunHorizontal = Astronomy.Horizon(time, observer, sunEquator.ra, sunEquator.dec, 'normal');
-  const isAstroDark = sunHorizontal.altitude < -12;
-
-  // 2. Moon Position
-  const moonEquator = Astronomy.Equator(Astronomy.Body.Moon, time, observer, true, true);
-  const moonHorizontal = Astronomy.Horizon(time, observer, moonEquator.ra, moonEquator.dec, 'normal');
-  const moonIllum = Astronomy.Illumination(Astronomy.Body.Moon, time);
-  const phaseAngle = Astronomy.MoonPhase(time);
-  const phaseName = getMoonPhaseName(moonIllum.phase_fraction, phaseAngle);
-
-  // 3. Galactic Core Position (Sagittarius A*)
-  const gcRa = 17.7611222; // Right Ascension in hours
-  const gcDec = -29.007806; // Declination in degrees
-  const gcHorizontal = Astronomy.Horizon(time, observer, gcRa, gcDec, 'normal');
-  const isCoreVisible = gcHorizontal.altitude >= horizonThreshold;
-
-  // 4. Moon-Core Separation (Angular separation)
-  const gcDecRad = degToRad(gcDec);
-  const gcRaRad = degToRad(gcRa * 15);
-  const moonDecRad = degToRad(moonEquator.dec);
-  const moonRaRad = degToRad(moonEquator.ra * 15);
-  const cosTheta = Math.sin(gcDecRad) * Math.sin(moonDecRad) + Math.cos(gcDecRad) * Math.cos(moonDecRad) * Math.cos(gcRaRad - moonRaRad);
-  const moonCoreSeparation = radToDeg(Math.acos(Math.max(-1, Math.min(1, cosTheta))));
-
-  // 5. Scoring Calculations (VQI)
-  let vqi = 0;
-  if (isAstroDark && isCoreVisible) {
-    let moonPenalty = 0;
-    if (moonHorizontal.altitude > 0) {
-      moonPenalty = moonIllum.phase_fraction * (1.0 - 0.7 * (moonCoreSeparation / 180));
-    }
-    moonPenalty = Math.max(0, Math.min(1.0, moonPenalty));
-
-    // Solar Twilight Penalty (progressive penalty between -12° and -18°)
-    let solarPenalty = 0;
-    if (sunHorizontal.altitude >= -18) {
-      solarPenalty = (sunHorizontal.altitude - (-18)) / 6; // 0 at -18°, 1 at -12°
-      solarPenalty = Math.max(0, Math.min(1.0, solarPenalty));
-    }
-
-    // Calculate VQI (only Sun and Moon)
-    vqi = 100 * (1.0 - moonPenalty) * (1.0 - solarPenalty);
-    vqi = Math.max(0, Math.min(100, Math.round(vqi)));
-  }
-
-  return {
-    sun: {
-      altitude: sunHorizontal.altitude,
-      azimuth: sunHorizontal.azimuth,
-      ra: sunEquator.ra * 15,
-      dec: sunEquator.dec,
-    },
-    moon: {
-      altitude: moonHorizontal.altitude,
-      azimuth: moonHorizontal.azimuth,
-      ra: moonEquator.ra * 15,
-      dec: moonEquator.dec,
-      illumination: moonIllum.phase_fraction,
-      phaseName,
-      phaseAngle,
-    },
-    galacticCore: {
-      altitude: gcHorizontal.altitude,
-      azimuth: gcHorizontal.azimuth,
-      ra: gcRa * 15,
-      dec: gcDec,
-    },
-    moonCoreSeparation,
-    isAstroDark,
-    isCoreVisible,
-    vqi,
-  };
-};
 
 export interface DailyAstroMetrics {
-  date: string; // YYYY-MM-DD
+  date: string;
+  timezone: string;
   sunrise: Date | null;
   sunset: Date | null;
-  astroDarkStart: Date | null;
-  astroDarkEnd: Date | null;
+  astronomicalDusk: Date | null;
+  astronomicalDawn: Date | null;
   moonRise: Date | null;
   moonSet: Date | null;
+  coreRise: Date | null;
+  coreSet: Date | null;
   moonPhasePct: number;
   moonPhaseName: string;
-  peakVqiScore: number;
-  bestViewingStart: Date | null;
-  bestViewingEnd: Date | null;
-  galacticPlaneAngleAtMidnight: number;
-  hourlyMetrics: Array<{
-    time: Date;
-    vqi: number;
-    coreAltitude: number;
-    coreAzimuth: number;
-    sunAltitude: number;
-    moonAltitude: number;
-    moonAzimuth: number;
-    moonIllumination: number;
-  }>;
-  vqiDurationFactor?: number;
+  nightScore: number;
+  peakScore: number;
+  observableMinutes: number;
+  bestWindow: ObservingWindow | null;
+  timeline: SkySample[];
 }
 
-/**
- * Calculates the angle between the Galactic Plane and the horizon at a given date/time
- */
-export const calculateGalacticPlaneAngle = (
-  date: Date,
-  location: LocationData
-): number => {
-  const { latitude, longitude, elevation = 0 } = location;
-  const time = Astronomy.MakeTime(date);
-  const observer = new Astronomy.Observer(latitude, longitude, elevation);
+const BORTLE_FACTORS = [0, 1, 0.96, 0.88, 0.76, 0.62, 0.47, 0.31, 0.18, 0.09];
+const SAMPLE_MINUTES = 5;
 
-  // Galactic North Pole coordinates (J2000)
-  const gnpRa = 192.85948 / 15; // convert to hours
-  const gnpDec = 27.12825;
+const clamp = (value: number, min = 0, max = 1) => Math.min(max, Math.max(min, value));
+const degToRad = (degrees: number) => (degrees * Math.PI) / 180;
 
-  const gnpHor = Astronomy.Horizon(time, observer, gnpRa, gnpDec, 'normal');
-  const planeAngle = 90 - Math.abs(gnpHor.altitude);
-  return Math.round(planeAngle);
+const angularSeparation = (
+  first: { ra: number; dec: number },
+  second: { ra: number; dec: number }
+) => {
+  const firstDec = degToRad(first.dec);
+  const secondDec = degToRad(second.dec);
+  const raDifference = degToRad((first.ra - second.ra) * 15);
+  const cosine =
+    Math.sin(firstDec) * Math.sin(secondDec) +
+    Math.cos(firstDec) * Math.cos(secondDec) * Math.cos(raDifference);
+  return Math.acos(clamp(cosine, -1, 1)) * (180 / Math.PI);
 };
 
-export const calculateDailyMetrics = (
-  dateStr: string, // YYYY-MM-DD
-  location: LocationData,
-  options: AstroEngineOptions = {}
-): DailyAstroMetrics => {
-  const [year, month, day] = dateStr.split("-").map(Number);
-  const localNoon = new Date(year, month - 1, day, 12, 0, 0);
+const moonPhaseName = (phase: number, illumination: number) => {
+  if (illumination < 0.02) return "New Moon";
+  if (illumination > 0.98) return "Full Moon";
+  if (phase < 90) return phase > 80 ? "First Quarter" : "Waxing Crescent";
+  if (phase < 180) return "Waxing Gibbous";
+  if (phase < 270) return phase > 260 ? "Last Quarter" : "Waning Gibbous";
+  return "Waning Crescent";
+};
 
-  const hourlyMetrics = [];
-  let maxHourlyVqi = 0;
-  let bestViewingStart: Date | null = null;
-  let bestViewingEnd: Date | null = null;
-  
-  let astroDarkStart: Date | null = null;
-  let astroDarkEnd: Date | null = null;
+const sampleSky = (date: Date, location: PlannerLocation, settings: PlannerSettings): SkySample => {
+  const observer = new Astronomy.Observer(location.latitude, location.longitude, location.elevation);
+  const time = Astronomy.MakeTime(date);
+  const sun = Astronomy.Equator(Astronomy.Body.Sun, time, observer, true, true);
+  const moon = Astronomy.Equator(Astronomy.Body.Moon, time, observer, true, true);
+  const core = Astronomy.Equator(GALACTIC_CORE, time, observer, true, true);
+  const sunHorizontal = Astronomy.Horizon(time, observer, sun.ra, sun.dec, "normal");
+  const moonHorizontal = Astronomy.Horizon(time, observer, moon.ra, moon.dec, "normal");
+  const coreHorizontal = Astronomy.Horizon(time, observer, core.ra, core.dec, "normal");
+  const illumination = Astronomy.Illumination(Astronomy.Body.Moon, time).phase_fraction;
+  const separation = angularSeparation(moon, core);
+  const isAstronomicalDark = sunHorizontal.altitude <= -18;
+  // A usable Milky Way exposure window needs both astronomical darkness and
+  // the Moon below the horizon; lunar phase is not a substitute for moonset.
+  const isMoonless = moonHorizontal.altitude < 0;
+  const isObservable = isAstronomicalDark && isMoonless && coreHorizontal.altitude >= settings.horizonThreshold;
 
-  // Let's check 25 hourly points from 12:00 PM to 12:00 PM next day
-  for (let i = 0; i <= 24; i++) {
-    const checkTime = new Date(localNoon.getTime() + i * 3600 * 1000);
-    const state = calculateAstroState(checkTime, location, options);
-    
-    hourlyMetrics.push({
-      time: checkTime,
-      vqi: state.vqi,
-      coreAltitude: state.galacticCore.altitude,
-      coreAzimuth: state.galacticCore.azimuth,
-      sunAltitude: state.sun.altitude,
-      moonAltitude: state.moon.altitude,
-      moonAzimuth: state.moon.azimuth,
-      moonIllumination: state.moon.illumination,
-    });
-
-    if (state.vqi > maxHourlyVqi) {
-      maxHourlyVqi = state.vqi;
-    }
+  let score = 0;
+  if (isObservable) {
+    const thresholdSin = Math.sin(degToRad(settings.horizonThreshold));
+    const coreSin = Math.sin(degToRad(coreHorizontal.altitude));
+    const altitudeFactor = 0.42 + 0.58 * Math.pow(clamp((coreSin - thresholdSin) / (Math.sin(degToRad(70)) - thresholdSin)), 0.55);
+    const moonHeight = clamp(Math.sin(degToRad(moonHorizontal.altitude)));
+    const proximity = Math.exp(-Math.pow(separation / 42, 2));
+    const moonPenalty = clamp(illumination * moonHeight * (0.28 + 0.72 * proximity));
+    const lightPollutionFactor = BORTLE_FACTORS[clamp(Math.round(settings.bortleScale), 1, 9)];
+    score = Math.round(100 * lightPollutionFactor * altitudeFactor * (1 - moonPenalty));
   }
-
-  // To find precise Astro Dark start/end and Moon rise/set, let's scan at 10-minute resolution
-  let lastSunAlt = 0;
-  let lastMoonAlt = 0;
-  let moonRise: Date | null = null;
-  let moonSet: Date | null = null;
-  let sunrise: Date | null = null;
-  let sunset: Date | null = null;
-  
-  // We'll sample 24 hours at 10-minute steps (144 steps)
-  for (let step = 0; step <= 144; step++) {
-    const time = new Date(localNoon.getTime() + step * 10 * 60 * 1000);
-    const state = calculateAstroState(time, location, options);
-
-    // Track astro dark boundaries (astronomical darkness Sun < -18°)
-    if (state.sun.altitude < -18) {
-      if (!astroDarkStart) astroDarkStart = time;
-      astroDarkEnd = time;
-    }
-
-    // Track best viewing window (VQI > 15 is considered "viewable" or when VQI > 0)
-    if (state.vqi > 0 && state.vqi >= Math.max(10, maxHourlyVqi * 0.4)) {
-      if (!bestViewingStart) bestViewingStart = time;
-      bestViewingEnd = time;
-    }
-
-    // Simple rise/set detection based on horizon crossing
-    if (step > 0) {
-      // Sun rise/set detection
-      if (lastSunAlt > 0 && state.sun.altitude <= 0 && !sunset) {
-        sunset = time;
-      }
-      if (lastSunAlt <= 0 && state.sun.altitude > 0 && !sunrise) {
-        sunrise = time;
-      }
-
-      // Moon rise/set detection
-      if (lastMoonAlt <= 0 && state.moon.altitude > 0 && !moonRise) {
-        moonRise = time;
-      }
-      if (lastMoonAlt > 0 && state.moon.altitude <= 0 && !moonSet) {
-        moonSet = time;
-      }
-    }
-    lastSunAlt = state.sun.altitude;
-    lastMoonAlt = state.moon.altitude;
-  }
-
-  // Calculate duration factor based on length of best viewing window
-  let durationFactor = 1.0;
-  if (bestViewingStart && bestViewingEnd) {
-    const duration = (bestViewingEnd.getTime() - bestViewingStart.getTime()) / (1000 * 60 * 60);
-    if (duration >= 3.0) {
-      durationFactor = 1.0;
-    } else if (duration >= 1.5) {
-      durationFactor = 0.6 + 0.4 * (duration - 1.5) / 1.5;
-    } else if (duration >= 0.5) {
-      durationFactor = 0.2 + 0.4 * (duration - 0.5) / 1.0;
-    } else {
-      durationFactor = 0.0;
-    }
-  } else {
-    durationFactor = 0.0;
-  }
-
-  // Get moon phase metrics from mid-night (12:00 AM)
-  const midnight = new Date(localNoon.getTime() + 12 * 3600 * 1000);
-  const midnightState = calculateAstroState(midnight, location, options);
-  const gpAngle = calculateGalacticPlaneAngle(midnight, location);
-
-  // Weight the daily VQI score to prioritize 1:00 AM (index 13 of hourlyMetrics)
-  const vqiAt1AM = hourlyMetrics[13]?.vqi ?? 0;
-  const baseDailyVqi = 0.6 * vqiAt1AM + 0.4 * maxHourlyVqi;
-  const peakVqiScore = Math.max(0, Math.min(100, Math.round(baseDailyVqi * durationFactor)));
 
   return {
-    date: dateStr,
+    time: date,
+    sunAltitude: sunHorizontal.altitude,
+    moonAltitude: moonHorizontal.altitude,
+    moonAzimuth: moonHorizontal.azimuth,
+    moonIllumination: illumination,
+    coreAltitude: coreHorizontal.altitude,
+    coreAzimuth: coreHorizontal.azimuth,
+    moonCoreSeparation: separation,
+    score,
+    isAstronomicalDark,
+    isMoonless,
+    isObservable,
+  };
+};
+
+export const scoreTimeline = (timeline: SkySample[]) => {
+  const observable = timeline.filter((sample) => sample.isObservable);
+  const observableMinutes = observable.length * SAMPLE_MINUTES;
+  if (!observable.length) {
+    return { nightScore: 0, peakScore: 0, observableMinutes: 0 };
+  }
+
+  // A night's rating is the best two hours, discounted when the usable window is short.
+  const topTwoHours = [...observable]
+    .sort((left, right) => right.score - left.score)
+    .slice(0, Math.ceil(120 / SAMPLE_MINUTES));
+  const average = topTwoHours.reduce((sum, sample) => sum + sample.score, 0) / topTwoHours.length;
+  const durationFactor = clamp(observableMinutes / 90);
+
+  return {
+    nightScore: Math.round(average * durationFactor),
+    peakScore: Math.max(...observable.map((sample) => sample.score)),
+    observableMinutes,
+  };
+};
+
+const findBestWindow = (timeline: SkySample[]): ObservingWindow | null => {
+  const windows: ObservingWindow[] = [];
+  let segment: SkySample[] = [];
+
+  const closeSegment = () => {
+    if (!segment.length) return;
+    const scores = segment.map((sample) => sample.score);
+    const durationMinutes = segment.length * SAMPLE_MINUTES;
+    windows.push({
+      start: segment[0].time,
+      end: new Date(segment[segment.length - 1].time.getTime() + SAMPLE_MINUTES * 60_000),
+      durationMinutes,
+      averageScore: Math.round(scores.reduce((sum, score) => sum + score, 0) / scores.length),
+      peakScore: Math.max(...scores),
+    });
+    segment = [];
+  };
+
+  timeline.forEach((sample) => {
+    if (sample.isObservable) segment.push(sample);
+    else closeSegment();
+  });
+  closeSegment();
+
+  return windows.sort(
+    (left, right) =>
+      right.averageScore * Math.min(1, right.durationMinutes / 75) -
+      left.averageScore * Math.min(1, left.durationMinutes / 75)
+  )[0] ?? null;
+};
+
+const eventDate = (time: Astronomy.AstroTime | null) => time?.date ?? null;
+
+/**
+ * Calculates the observing night in the selected site's own civil timezone.
+ * Sun and Moon events are solved by Astronomy Engine; the fixed Galactic Core is
+ * also registered as a star so its horizon crossings are solved rather than guessed.
+ */
+export const calculateDailyMetrics = (
+  date: string,
+  location: PlannerLocation,
+  settings: PlannerSettings
+): DailyAstroMetrics => {
+  const observer = new Astronomy.Observer(location.latitude, location.longitude, location.elevation);
+  const dayStart = zonedDateTimeToUtc(date, location.timezone);
+  const nextDate = addDays(date, 1);
+  const localNoon = zonedDateTimeToUtc(date, location.timezone, 12);
+  const timelineStart = zonedDateTimeToUtc(date, location.timezone, 15);
+  const timelineEnd = zonedDateTimeToUtc(nextDate, location.timezone, 11);
+
+  const sunset = eventDate(Astronomy.SearchRiseSet(Astronomy.Body.Sun, observer, -1, dayStart, 1.1));
+  // The plan is for the night that starts on `date`: sunset first, then the
+  // following sunrise. Moon events use the same afternoon-to-morning span.
+  const sunrise = eventDate(Astronomy.SearchRiseSet(Astronomy.Body.Sun, observer, 1, sunset ?? timelineStart, 1.1));
+  const astronomicalDusk = eventDate(Astronomy.SearchAltitude(Astronomy.Body.Sun, observer, -1, dayStart, 1.1, -18));
+  const astronomicalDawn = eventDate(
+    Astronomy.SearchAltitude(Astronomy.Body.Sun, observer, 1, astronomicalDusk ?? dayStart, 1.1, -18)
+  );
+  const moonRise = eventDate(Astronomy.SearchRiseSet(Astronomy.Body.Moon, observer, 1, timelineStart, 1.1));
+  const moonSet = eventDate(Astronomy.SearchRiseSet(Astronomy.Body.Moon, observer, -1, timelineStart, 1.1));
+  const coreRise = eventDate(Astronomy.SearchAltitude(GALACTIC_CORE, observer, 1, localNoon, 1.1, settings.horizonThreshold));
+  const coreSet = eventDate(Astronomy.SearchAltitude(GALACTIC_CORE, observer, -1, localNoon, 1.1, settings.horizonThreshold));
+
+  const timeline: SkySample[] = [];
+  for (let time = timelineStart.getTime(); time <= timelineEnd.getTime(); time += SAMPLE_MINUTES * 60_000) {
+    timeline.push(sampleSky(new Date(time), location, settings));
+  }
+
+  const midnight = zonedDateTimeToUtc(nextDate, location.timezone);
+  const moon = Astronomy.Illumination(Astronomy.Body.Moon, midnight).phase_fraction;
+  const phase = Astronomy.MoonPhase(midnight);
+  const summary = scoreTimeline(timeline);
+
+  return {
+    date,
+    timezone: location.timezone,
     sunrise,
     sunset,
-    astroDarkStart,
-    astroDarkEnd,
+    astronomicalDusk,
+    astronomicalDawn,
     moonRise,
     moonSet,
-    moonPhasePct: midnightState.moon.illumination,
-    moonPhaseName: midnightState.moon.phaseName,
-    peakVqiScore,
-    bestViewingStart,
-    bestViewingEnd,
-    galacticPlaneAngleAtMidnight: gpAngle,
-    hourlyMetrics,
-    vqiDurationFactor: durationFactor,
+    coreRise,
+    coreSet,
+    moonPhasePct: moon,
+    moonPhaseName: moonPhaseName(phase, moon),
+    ...summary,
+    bestWindow: findBestWindow(timeline),
+    timeline,
   };
 };

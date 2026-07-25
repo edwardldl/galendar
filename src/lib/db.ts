@@ -1,145 +1,60 @@
-// src/lib/db.ts
-
 import { DailyAstroMetrics } from "./astroEngine";
 
-const DB_NAME = "SeleneGalacticaDB";
-const STORE_NAME = "ephemeris_cache";
-const DB_VERSION = 1;
+const DB_NAME = "galendar";
+const STORE_NAME = "night_predictions";
+const DB_VERSION = 2;
 
-let dbInstance: IDBDatabase | null = null;
+let database: IDBDatabase | null = null;
 
-/**
- * Initializes the IndexedDB database
- */
-const getDB = (): Promise<IDBDatabase> => {
-  if (dbInstance) return Promise.resolve(dbInstance);
+const openDatabase = (): Promise<IDBDatabase> => {
+  if (database) return Promise.resolve(database);
+  if (typeof window === "undefined") return Promise.reject(new Error("IndexedDB requires a browser"));
 
   return new Promise((resolve, reject) => {
-    // Check if window is defined (for server-side rendering in Next.js)
-    if (typeof window === "undefined") {
-      reject(new Error("IndexedDB is only available in the browser"));
-      return;
-    }
-
     const request = window.indexedDB.open(DB_NAME, DB_VERSION);
-
-    request.onerror = (event) => {
-      console.error("IndexedDB error:", request.error);
-      reject(request.error);
+    request.onerror = () => reject(request.error);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(STORE_NAME)) request.result.createObjectStore(STORE_NAME, { keyPath: "key" });
     };
-
-    request.onsuccess = (event) => {
-      dbInstance = request.result;
-      resolve(dbInstance);
-    };
-
-    request.onupgradeneeded = (event) => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: "cacheKey" });
-      }
+    request.onsuccess = () => {
+      database = request.result;
+      resolve(request.result);
     };
   });
 };
 
-/**
- * Generates a unique cache key based on location, settings, and date
- */
 export const getCacheKey = (
-  lat: number,
-  lon: number,
+  latitude: number,
+  longitude: number,
+  elevation: number,
+  timezone: string,
   bortle: number,
   horizon: number,
-  dateStr: string
-): string => {
-  return `${lat.toFixed(2)}_${lon.toFixed(2)}_${bortle}_${horizon}_${dateStr}_v5`;
-};
+  date: string
+) => `prediction-v8:${latitude.toFixed(4)}:${longitude.toFixed(4)}:${elevation}:${timezone}:${bortle}:${horizon}:${date}`;
 
-/**
- * Retrieves a cached DailyAstroMetrics record
- */
-export const getCachedMetrics = async (
-  cacheKey: string
-): Promise<DailyAstroMetrics | null> => {
+export const getCachedMetrics = async (key: string): Promise<DailyAstroMetrics | null> => {
   try {
-    const db = await getDB();
-    return new Promise((resolve, reject) => {
-      const transaction = db.transaction(STORE_NAME, "readonly");
-      const store = transaction.objectStore(STORE_NAME);
-      const request = store.get(cacheKey);
-
-      request.onsuccess = () => {
-        if (request.result) {
-          resolve(request.result.metrics);
-        } else {
-          resolve(null);
-        }
-      };
-
-      request.onerror = () => {
-        reject(request.error);
-      };
+    const db = await openDatabase();
+    return await new Promise((resolve, reject) => {
+      const request = db.transaction(STORE_NAME, "readonly").objectStore(STORE_NAME).get(key);
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => resolve(request.result?.metrics ?? null);
     });
-  } catch (err) {
-    console.warn("Error reading from IndexedDB cache:", err);
+  } catch {
     return null;
   }
 };
 
-/**
- * Stores a DailyAstroMetrics record in the cache
- */
-export const cacheMetrics = async (
-  cacheKey: string,
-  metrics: DailyAstroMetrics
-): Promise<void> => {
+export const cacheMetrics = async (key: string, metrics: DailyAstroMetrics): Promise<void> => {
   try {
-    const db = await getDB();
-    return new Promise((resolve, reject) => {
-      const transaction = db.transaction(STORE_NAME, "readwrite");
-      const store = transaction.objectStore(STORE_NAME);
-      
-      const record = {
-        cacheKey,
-        metrics,
-        timestamp: Date.now(),
-      };
-
-      const request = store.put(record);
-
-      request.onsuccess = () => {
-        resolve();
-      };
-
-      request.onerror = () => {
-        reject(request.error);
-      };
+    const db = await openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const request = db.transaction(STORE_NAME, "readwrite").objectStore(STORE_NAME).put({ key, metrics, cachedAt: Date.now() });
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => resolve();
     });
-  } catch (err) {
-    console.warn("Error writing to IndexedDB cache:", err);
-  }
-};
-
-/**
- * Clears the entire ephemeris cache
- */
-export const clearCache = async (): Promise<void> => {
-  try {
-    const db = await getDB();
-    return new Promise((resolve, reject) => {
-      const transaction = db.transaction(STORE_NAME, "readwrite");
-      const store = transaction.objectStore(STORE_NAME);
-      const request = store.clear();
-
-      request.onsuccess = () => {
-        resolve();
-      };
-
-      request.onerror = () => {
-        reject(request.error);
-      };
-    });
-  } catch (err) {
-    console.warn("Error clearing IndexedDB cache:", err);
+  } catch {
+    // The app remains usable when private browsing disables IndexedDB.
   }
 };

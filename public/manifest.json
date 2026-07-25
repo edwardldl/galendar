@@ -1,12 +1,12 @@
 {
-  "name": "Galendar - Milky Way Galactic Core Planner",
+  "name": "Galendar — Milky Way Planner",
   "short_name": "Galendar",
-  "description": "Programmatically plan the best dates, hourly windows, and locations to view and photograph the Milky Way Galactic Core.",
+  "description": "A site-local planner for Milky Way observing and photography windows.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#020205",
-  "theme_color": "#0a0a16",
-  "orientation": "portrait-primary",
+  "background_color": "#070b14",
+  "theme_color": "#070b14",
+  "orientation": "any",
   "icons": [
     {
       "src": "/icon-192.png",

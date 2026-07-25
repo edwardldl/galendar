@@ -1,4 +1,4 @@
-const CACHE_NAME = 'galendar-cache-v1';
+const CACHE_NAME = 'galendar-v8';
 const PRECACHE_ASSETS = [
   '/',
   '/manifest.json',

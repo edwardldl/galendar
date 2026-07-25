@@ -5,8 +5,8 @@ import './globals.css'
 const inter = Inter({ subsets: ['latin'] })
 
 export const metadata: Metadata = {
-  title: 'Galendar - Milky Way Galactic Core Planner',
-  description: 'Programmatically plan the best dates, hourly windows, and locations to view and photograph the Milky Way Galactic Core.',
+  title: 'Galendar — Milky Way Planner',
+  description: 'Site-local Milky Way planning using astronomical darkness, Galactic Core altitude, lunar interference, and optional cloud forecasts.',
   manifest: '/manifest.json',
   themeColor: '#0a0a16',
   viewport: {
