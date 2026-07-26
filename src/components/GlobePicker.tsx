@@ -5,7 +5,7 @@ import Globe, { type GlobeInstance } from "globe.gl";
 import { Crosshair, MapPin, Rotate3D, Sun, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { feature } from "topojson-client";
-import { AdditiveBlending, AmbientLight, BufferGeometry, CanvasTexture, Color, DirectionalLight, DoubleSide, Float32BufferAttribute, Group, MeshBasicMaterial, MeshPhongMaterial, PerspectiveCamera, Points, PointsMaterial, Sprite, SpriteMaterial, Vector3 } from "three";
+import { AdditiveBlending, AmbientLight, BufferGeometry, CanvasTexture, Color, DirectionalLight, DoubleSide, Float32BufferAttribute, Group, MeshBasicMaterial, MeshPhongMaterial, Points, PointsMaterial, Sprite, SpriteMaterial, Vector3 } from "three";
 import landTopology from "world-atlas/land-110m.json";
 import lightPollutionSource from "../data/light_pollution_points.json";
 import { PlannerLocation } from "../lib/types";
@@ -48,6 +48,18 @@ const earthRadiusAu = 6_378.137 / 149_597_870.7;
 const displayedMoonDistanceScale = 0.32;
 
 const wrapLongitude = (longitude: number) => ((longitude + 180) % 360 + 360) % 360 - 180;
+
+const vectorToSubpoint = (vectorEqj: Astronomy.Vector, time: Astronomy.AstroTime) => {
+  const vector = Astronomy.RotateVector(Astronomy.Rotation_EQJ_EQD(time), vectorEqj);
+  const distanceAu = Math.hypot(vector.x, vector.y, vector.z);
+  const latitude = Math.asin(vector.z / distanceAu) * (180 / Math.PI);
+  const rightAscensionHours = ((Math.atan2(vector.y, vector.x) * 12) / Math.PI + 24) % 24;
+  return {
+    latitude,
+    longitude: wrapLongitude((rightAscensionHours - Astronomy.SiderealTime(time)) * 15),
+    distanceAu,
+  };
+};
 
 const drawMoonPhase = (context: CanvasRenderingContext2D, phaseDegrees: number) => {
   const canvasSize = context.canvas.width;
@@ -127,20 +139,10 @@ const createLightPollutionLayer = (globe: GlobeInstance, sunlightDirection: Vect
   const positions = new Float32Array(lightPollutionPoints.length * 3);
   const fullColors = new Float32Array(lightPollutionPoints.length * 3);
   const nightColors = new Float32Array(lightPollutionPoints.length * 3);
-  const sunlight = sunlightDirection.clone().normalize();
 
   lightPollutionPoints.forEach(([latitude, longitude, intensity], index) => {
     const position = globe.getCoords(latitude, longitude, 0.011);
-    const distance = Math.hypot(position.x, position.y, position.z);
-    const sunExposure = (position.x * sunlight.x + position.y * sunlight.y + position.z * sunlight.z) / distance;
-    // Use a wide dawn/dusk band: dots begin fading in during late daylight
-    // before sunset and linger dimly after sunrise. They are fully bright
-    // below astronomical twilight (~-18°) and fully off above ~+9°.
-    const transition = Math.max(0, Math.min(1, (sunExposure - astronomicalTwilightSine) / (daylightFadeEndSine - astronomicalTwilightSine)));
-    const easedTransition = transition * transition * (3 - 2 * transition);
-    const nightFactor = 1 - easedTransition;
     const brightness = Math.pow(intensity, 0.58);
-    const nightBrightness = brightness * nightFactor;
     const offset = index * 3;
     positions[offset] = position.x;
     positions[offset + 1] = position.y;
@@ -149,14 +151,10 @@ const createLightPollutionLayer = (globe: GlobeInstance, sunlightDirection: Vect
     fullColors[offset] = brightness;
     fullColors[offset + 1] = brightness * 0.55;
     fullColors[offset + 2] = brightness * 0.16;
-    nightColors[offset] = nightBrightness;
-    nightColors[offset + 1] = nightBrightness * 0.55;
-    nightColors[offset + 2] = nightBrightness * 0.16;
   });
 
-  // Use two static GPU layers and swap their visibility. Updating the color
-  // attribute in-place was too easy for some WebGL drivers to defer, making
-  // the control appear inert until a later redraw.
+  // The full-night layer stays static. The daylight-masked layer is refreshed
+  // from the live solar direction without rebuilding the globe itself.
   const createLayer = (colors: Float32Array, name: string) => {
     const geometry = new BufferGeometry();
     geometry.setAttribute("position", new Float32BufferAttribute(positions.slice(), 3));
@@ -181,15 +179,69 @@ const createLightPollutionLayer = (globe: GlobeInstance, sunlightDirection: Vect
   const fullLayer = createLayer(fullColors, "VIIRS 2021 light pollution");
   const nightLayer = createLayer(nightColors, "VIIRS 2021 light pollution — sunrise masked");
   nightLayer.layer.visible = false;
+  // Keep the initially hidden layer transparent as well as invisible. Otherwise
+  // its first frame during the initial cross-fade briefly doubles night-side dots.
+  nightLayer.material.opacity = 0;
+  let daylightMaskEnabled = false;
+  let maskTransitionFrame: number | null = null;
+
+  const setSunlightDirection = (direction: Vector3) => {
+    const sunlight = direction.clone().normalize();
+    for (let index = 0; index < lightPollutionPoints.length; index += 1) {
+      const offset = index * 3;
+      const distance = Math.hypot(positions[offset], positions[offset + 1], positions[offset + 2]);
+      const sunExposure = (positions[offset] * sunlight.x + positions[offset + 1] * sunlight.y + positions[offset + 2] * sunlight.z) / distance;
+      // Fade across astronomical/civil twilight, then remove lights in broad
+      // daylight. The direction changes continuously with the real Sun.
+      const transition = Math.max(0, Math.min(1, (sunExposure - astronomicalTwilightSine) / (daylightFadeEndSine - astronomicalTwilightSine)));
+      const easedTransition = transition * transition * (3 - 2 * transition);
+      const nightBrightness = fullColors[offset] * (1 - easedTransition);
+      nightColors[offset] = nightBrightness;
+      nightColors[offset + 1] = nightBrightness * 0.55;
+      nightColors[offset + 2] = nightBrightness * 0.16;
+    }
+    // Replacing the GPU attribute forces an immediate redraw across WebGL
+    // implementations; it avoids the deferred-update issue seen with in-place
+    // color mutation on this large point cloud.
+    const previousColor = nightLayer.geometry.getAttribute("color");
+    nightLayer.geometry.setAttribute("color", new Float32BufferAttribute(nightColors.slice(), 3));
+    if ("dispose" in previousColor && typeof previousColor.dispose === "function") previousColor.dispose();
+  };
+  setSunlightDirection(sunlightDirection);
 
   const setDaylightMask = (enabled: boolean) => {
-    fullLayer.layer.visible = !enabled;
-    nightLayer.layer.visible = enabled;
+    if (enabled === daylightMaskEnabled && maskTransitionFrame === null) return;
+    if (maskTransitionFrame !== null) window.cancelAnimationFrame(maskTransitionFrame);
+    const fullStart = fullLayer.layer.visible ? fullLayer.material.opacity : 0;
+    const nightStart = nightLayer.layer.visible ? nightLayer.material.opacity : 0;
+    const fullEnd = enabled ? 0 : 0.82;
+    const nightEnd = enabled ? 0.82 : 0;
+    const startedAt = performance.now();
+    daylightMaskEnabled = enabled;
+    fullLayer.layer.visible = true;
+    nightLayer.layer.visible = true;
+
+    const animate = (now: number) => {
+      const progress = Math.min(1, (now - startedAt) / 380);
+      const eased = progress * progress * (3 - 2 * progress);
+      fullLayer.material.opacity = fullStart + (fullEnd - fullStart) * eased;
+      nightLayer.material.opacity = nightStart + (nightEnd - nightStart) * eased;
+      if (progress < 1) {
+        maskTransitionFrame = window.requestAnimationFrame(animate);
+        return;
+      }
+      fullLayer.layer.visible = !enabled;
+      nightLayer.layer.visible = enabled;
+      maskTransitionFrame = null;
+    };
+    maskTransitionFrame = window.requestAnimationFrame(animate);
   };
 
   return {
     setDaylightMask,
+    setSunlightDirection,
     dispose: () => {
+      if (maskTransitionFrame !== null) window.cancelAnimationFrame(maskTransitionFrame);
       [fullLayer, nightLayer].forEach(({ layer, geometry, material }) => {
         globe.scene().remove(layer);
         geometry.dispose();
@@ -199,8 +251,7 @@ const createLightPollutionLayer = (globe: GlobeInstance, sunlightDirection: Vect
   };
 };
 
-const createCelestialBackdrop = (globe: GlobeInstance) => {
-  const camera = globe.camera();
+const createCelestialBackdrop = (globe: GlobeInstance, onSunDirectionChange: (direction: Vector3) => void) => {
   const scene = globe.scene();
   const backdrop = new Group();
   const starsGeometry = new BufferGeometry();
@@ -268,37 +319,30 @@ const createCelestialBackdrop = (globe: GlobeInstance) => {
   scene.add(backdrop);
   const updateMoon = () => {
     const time = Astronomy.MakeTime(new Date());
-    const moonVectorEqj = Astronomy.GeoMoon(time);
-    const moonVector = Astronomy.RotateVector(Astronomy.Rotation_EQJ_EQD(time), moonVectorEqj);
-    const distanceAu = Math.hypot(moonVector.x, moonVector.y, moonVector.z);
-    const lunarDeclination = Math.asin(moonVector.z / distanceAu) * (180 / Math.PI);
-    const rightAscensionHours = ((Math.atan2(moonVector.y, moonVector.x) * 12) / Math.PI + 24) % 24;
-    // The sublunar longitude solves local sidereal time = lunar right ascension.
-    const sublunarLongitude = wrapLongitude((rightAscensionHours - Astronomy.SiderealTime(time)) * 15);
-    const lunarEarthRadii = distanceAu / earthRadiusAu;
+    const lunarSubpoint = vectorToSubpoint(Astronomy.GeoMoon(time), time);
+    const lunarEarthRadii = lunarSubpoint.distanceAu / earthRadiusAu;
     // The physical Moon is ~60 Earth radii away, which places it beyond a
     // useful interactive globe view. Keep its exact direction while using a
     // compact 18–21 Earth-radii display orbit.
     const displayedLunarEarthRadii = lunarEarthRadii * displayedMoonDistanceScale;
-    moon.position.copy(globe.getCoords(lunarDeclination, sublunarLongitude, displayedLunarEarthRadii - 1));
+    moon.position.copy(globe.getCoords(lunarSubpoint.latitude, lunarSubpoint.longitude, displayedLunarEarthRadii - 1));
     drawMoonPhase(moonContext, Astronomy.MoonPhase(time));
     moonTexture.needsUpdate = true;
   };
+  const updateSun = () => {
+    const time = Astronomy.MakeTime(new Date());
+    const solarSubpoint = vectorToSubpoint(Astronomy.GeoVector(Astronomy.Body.Sun, time, true), time);
+    // The sprite's distance is display-compressed, but its direction is the
+    // live geocentric solar direction used by the globe lighting and mask.
+    sun.position.copy(globe.getCoords(solarSubpoint.latitude, solarSubpoint.longitude, 15));
+    onSunDirectionChange(sun.position.clone().normalize());
+  };
   const place = () => {
-    camera.updateMatrixWorld();
-    const origin = camera.getWorldPosition(new Vector3());
-    const forward = camera.getWorldDirection(new Vector3());
-    const right = forward.clone().cross(new Vector3(0, 1, 0)).normalize();
-    const up = right.clone().cross(forward).normalize();
-    const perspective = camera as PerspectiveCamera;
-    const distance = 1500;
-    const halfHeight = Math.tan((perspective.fov * Math.PI) / 360) * distance;
-    const halfWidth = halfHeight * perspective.aspect;
-    sun.position.copy(origin).addScaledVector(forward, distance).addScaledVector(right, -halfWidth * 0.7).addScaledVector(up, halfHeight * 0.57);
+    updateSun();
     updateMoon();
   };
   place();
-  const celestialUpdateTimer = window.setInterval(place, 5 * 60 * 1000);
+  const celestialUpdateTimer = window.setInterval(place, 60_000);
 
   return {
     place,
@@ -601,7 +645,10 @@ export function GlobePicker({ locations, activeLocationId, onSelectCoordinates, 
       canvas.addEventListener("contextmenu", showPinCandidateAtPointer);
       const pollutionLayer = createLightPollutionLayer(globe, keyLight.position);
       lightPollutionLayer.current = pollutionLayer;
-      celestialBackdrop = createCelestialBackdrop(globe);
+      celestialBackdrop = createCelestialBackdrop(globe, (sunDirection) => {
+        keyLight.position.copy(sunDirection).multiplyScalar(5);
+        pollutionLayer.setSunlightDirection(sunDirection);
+      });
       const controls = globe.controls();
       controls.enablePan = false;
       controls.enableDamping = true;

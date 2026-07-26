@@ -89,12 +89,12 @@ The setting is off by default. Keep it off by default unless product direction c
 Stars, Sun, and Moon are handled in `createCelestialBackdrop` in `GlobePicker.tsx`.
 
 - Stars are deterministic world-space points.
-- Sun is a procedural canvas sprite used as an atmospheric backdrop element.
+- Sun is a procedural canvas sprite placed from its live geocentric direction.
 - Moon uses `astronomy-engine` for live geocentric position and `MoonPhase` for its phase.
 
-Moon placement takes its geocentric EQJ vector, rotates it to the equator of date, converts it to a sublunar latitude/longitude using Greenwich sidereal time, and places it relative to the globe. Its displayed orbit is intentionally compressed to approximately 18–21 Earth radii for legibility; its direction, lunar distance variation, and phase remain astronomy-derived.
+Moon placement takes its geocentric EQJ vector, rotates it to the equator of date, converts it to a sublunar latitude/longitude using Greenwich sidereal time, and places it relative to the globe. Its displayed orbit is intentionally compressed to approximately 18–21 Earth radii for legibility; its direction, lunar distance variation, and phase remain astronomy-derived. The same live solar direction drives the Sun sprite, globe key light, and day-side light-pollution fade.
 
-The moon canvas is redrawn from the current phase, with correct waxing/waning side. Celestial positions refresh every five minutes.
+The moon canvas is redrawn from the current phase, with correct waxing/waning side. Celestial positions and the sunlight mask refresh every minute.
 
 ## Location model
 
@@ -158,4 +158,3 @@ Before handing off a UI or interaction change:
    npm run build
    git diff --check
    ```
-
